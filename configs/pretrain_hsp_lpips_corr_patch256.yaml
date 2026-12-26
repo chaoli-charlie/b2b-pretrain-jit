@@ -1,0 +1,136 @@
+project: b2b-jit
+run_name: b2b-jit-hspfold0-lpips0p05-corr-patch256
+output_dir: /orcd/data/dinaktbi/001/b2b/output_dir/b2b-jit-hspfold0-lpips0p05-corr-patch256
+
+# ------------------------------------------------------------------- data
+data_root: /orcd/data/dinaktbi/001/b2b/datasets
+dataroot: shhs1_new
+# Hold out the fold the downstream probe evaluates on, so probe AUROC is
+# comparable to the collaborator's numbers. Same exclude-the-test-fold
+# behaviour as --var_split in b2b-pretrain-charlie; only the fold differs from
+# configs/pretrain_all_lpips_corr_patch256.yaml, which is the point of this run.
+# Measured with scripts/count_fold.py: train 17,404 / val 10,813 (allds/0 gives
+# 17,424 / 7,256), so the corpus is the same 12 datasets at the same size and
+# only the held-out membership moves. The HSP sites themselves (I0002-I0006,
+# S0001) and sleepfm are absent from this data root, so they contribute nothing.
+var_split: allds_w_hsp_4fold_v3/0
+split_root: /orcd/data/dinaktbi/001/b2b/vars_of_interest_8
+use_all_data: true
+val_dataroot: null
+# 0 = validate on the entire held-out fold, matching b2b's eval_one_epoch.
+val_max_recordings: 0
+breathing_channel: abdominal
+eeg_channel: c4_m1_multitaper
+# Precomputed breathing traces (scripts/cache_breathing.py). A missing or
+# stale entry falls back to computing inline, so this is safe to point at a
+# partially built cache.
+# On the project filesystem, not scratch: /orcd/data has been reliable throughout
+# (all training reads and checkpoint writes), while scratch is the prime suspect for
+# the node hangs. A hung mount would block np.load in uninterruptible I/O, and the
+# fallback only covers MISSING entries, not hung ones.
+breath_cache_dir: /orcd/data/dinaktbi/001/b2b/breath_cache
+crop_len: 512
+# 12 per rank x 4 ranks = 48 = the job's cpus-per-task. Measured: 8/rank already
+# keeps up with a 0.78 s compute step, so this has headroom for cold reads.
+num_workers: 12
+dataloader_prefetch: 3
+
+# --------------------------------------------------------------- geometry
+freq_bins: 256
+eeg_patch_freq: 32
+# 16 epochs per patch instead of 8: grid 8 x 32 = 256 EEG tokens (was 512), so
+# the sequence is 256 + 256 breathing = 512. Measured 203 ms/step vs 312 ms.
+# Time is the safe axis to coarsen -- 8 min per token still resolves sleep-stage
+# structure, whereas doubling eeg_patch_freq would put delta+theta in one token.
+# pca_channels is left at 128 so this is the ONLY difference from
+# configs/pretrain_all_lpips.yaml. Note that makes the patch embedding a 4x rank
+# reduction (512 values -> 128) instead of 2x; still far gentler than fresco's 24x.
+eeg_patch_time: 16
+breath_patch_epochs: 2
+
+# ------------------------------------------------------------------ model
+hidden_size: 768
+# 10 double-stream blocks = 151.8 M trainable parameters, matching the
+# 150.6 M of b2b-pretrain-charlie's decoupled_nc_cls4_v1 (3 x 8 blocks at
+# 768 wide).  A double-stream block holds ~2x a single-stream block, so 10
+# here corresponds to its 24.
+depth_double: 10
+breath_preamble_depth: 2
+num_heads: 12
+head_dim: 64
+mlp_ratio: 2.6667
+pca_channels: 128
+attention_impl: sdpa
+time_conditioning: true
+
+# -------------------------------------------------------------- diffusion
+t_lognorm_mu: -0.8
+t_lognorm_sigma: 0.8
+cond_drop_rate: 0.1
+noise_scale: 2.0
+mask_padded_loss: true
+
+# ------------------------------------------------------------- perceptual
+# LPIPS on the x-prediction, FRESCO's weight (b2b's VQGAN used 1.0 on these same
+# spectrograms). Gated to t >= 0.1, which drops only the noisiest ~4% of samples
+# where the conditional mean is legitimately blurry.
+# Expect l1_db to WORSEN relative to the baseline run while samples sharpen:
+# breathing leaves most EEG microstructure undetermined, so sharpening means
+# sampling plausible detail rather than predicting the posterior mean.
+# 0.05, matching the lpips0p05 sibling run, so that run is the direct control
+# for this one and corr_loss_weight is the only difference between them.
+lpips_weight: 0.05
+lpips_net: vgg
+lpips_resolution: 256
+percept_t_threshold: 0.1
+
+# -------------------------------------------------------------- optimizer
+# 64 is the measured L40S ceiling at this model size (33.4 GB peak of 47.7).
+micro_batch_size: 64
+# accum 1 at micro-batch 64 => global batch 256, the batch b2b's blr rule is
+# defined at, so learning_rate 1.5e-4 needs no rescaling. Also one gradient
+# all-reduce per step instead of six.
+grad_accum_steps: 1
+# 800 epochs x 68 steps/epoch (17,404 recordings / (64 x 4 ranks), accum 1).
+# Unchanged from the allds/0 run: 17,404 / 256 rounds to the same 68.
+num_steps: 54400
+warmup_steps: 2720   # 40 epochs, matching b2b's --warmup_epochs 40
+learning_rate: 0.00015
+adam_beta2: 0.95
+weight_decay: 0.05   # b2b's value; skips norms/biases via build_param_groups
+# b2b's --grad_clip default. Observed norms are 0.1-0.4, so this never binds in
+# normal training; it exists to catch a rare high-t sample, whose target is
+# amplified by up to 20x through the 1/(1-t) clamp in diffusion.py.
+max_grad_norm: 3.0
+# Horizon ~1/(1-decay) = 5,000 steps ~= 9% of the 54,400-step run. At 0.9999 the
+# horizon was 18% of the run, keeping the EMA weighted toward early weights.
+ema_decay: 0.9998
+amp_dtype: bf16
+# Measured 2.50x on L40S at this geometry (783 -> 313 ms/step, MFU 15.8% -> 39.5%).
+# One-time ~60 s warmup, plus a recompile for the validation/preview batch shapes.
+compile_model: true
+
+# ----------------------------------------------------------------- runtime
+log_every: 100
+ckpt_every: 25000
+# ~17 min of work at the measured 1.04 s/step. On a preemptible queue this bounds
+# what a preemption costs; each save is 2.47 GB / ~15 s (0.4% overhead overall).
+resume_ckpt_every: 1000
+save_keep: 3
+# Permanent milestones every 10k steps (5 over the 54,400-step run), plus the 3
+# most recent for crash recovery: ~8 files, ~20 GB. At 50000 a run this length
+# kept only its tail.
+save_keep_every: 10000
+sample_every: 5000
+sample_sampling_steps: 32
+sample_guidance_scale: 1.0   # dense conditioning: guidance 1.0 is the faithful setting
+eval_every: 5000
+eval_batches: 0   # 0 = full pass over the validation set
+eval_sampling_steps: 32
+eval_guidance_scale: 1.0
+
+wandb_enabled: true
+wandb_required: true   # abort at startup rather than train without metrics
+
+# Correlation loss added on top of LPIPS 0.1 (see the corr-only variant).
+corr_loss_weight: 0.02

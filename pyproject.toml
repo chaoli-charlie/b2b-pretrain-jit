@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "b2b-jit"
+version = "0.1.0"
+description = "Breathing-to-EEG generation with an x-prediction diffusion transformer"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "matplotlib",
+  "numpy",
+  "pyyaml",
+  "scipy",
+  "torch",
+  "wandb",
+]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.scripts]
+b2b-jit-train = "b2b_jit.train:main"
+
+[tool.setuptools.packages.find]
+include = ["b2b_jit*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

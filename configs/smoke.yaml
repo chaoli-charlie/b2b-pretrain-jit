@@ -1,0 +1,45 @@
+# Tiny end-to-end run: a handful of optimizer steps on one GPU, small model,
+# short windows.  Exercises the loader, the x-prediction step, the sampler,
+# the preview renderer and the validation metrics.
+project: b2b-jit
+run_name: b2b-jit-smoke
+# Checkpoints are ~3.7 GB at the production model size, so keep run output
+# off $HOME (200 GB quota) and on scratch.
+output_dir: /orcd/scratch/orcd/008/chaoli/b2b-jit/smoke
+
+data_root: /orcd/data/dinaktbi/001/b2b/datasets
+dataroot: shhs1_new
+val_dataroot: shhs2_new
+val_max_recordings: 4
+crop_len: 128
+num_workers: 2
+dataloader_prefetch: 2
+
+hidden_size: 256
+depth_double: 4
+breath_preamble_depth: 1
+num_heads: 4
+head_dim: 64
+pca_channels: 32
+attention_impl: sdpa
+
+micro_batch_size: 2
+grad_accum_steps: 1
+num_steps: 20
+warmup_steps: 5
+learning_rate: 0.0001
+ema_decay: 0.999
+amp_dtype: bf16
+
+log_every: 1
+ckpt_every: 20
+resume_ckpt_every: 20
+save_keep: 1
+sample_every: 10
+sample_sampling_steps: 4
+sample_count: 2
+eval_every: 10
+eval_batches: 1
+eval_sampling_steps: 4
+
+wandb_enabled: false

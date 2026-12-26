@@ -1,0 +1,92 @@
+project: b2b-jit
+run_name: b2b-jit-shhs1
+output_dir: /orcd/data/dinaktbi/001/b2b/output_dir/b2b-jit-shhs1
+
+# ------------------------------------------------------------------- data
+data_root: /orcd/data/dinaktbi/001/b2b/datasets
+dataroot: shhs1_new
+use_all_data: false
+val_dataroot: shhs2_new
+# 0 = validate on the entire held-out fold, matching b2b's eval_one_epoch.
+val_max_recordings: 0
+breathing_channel: abdominal
+eeg_channel: c4_m1_multitaper
+# Precomputed breathing traces (scripts/cache_breathing.py). A missing or
+# stale entry falls back to computing inline, so this is safe to point at a
+# partially built cache.
+breath_cache_dir: /orcd/scratch/orcd/008/chaoli/b2b-jit/breath_cache
+crop_len: 512
+num_workers: 24
+dataloader_prefetch: 3
+
+# --------------------------------------------------------------- geometry
+freq_bins: 256
+eeg_patch_freq: 32
+eeg_patch_time: 8
+breath_patch_epochs: 2
+
+# ------------------------------------------------------------------ model
+hidden_size: 768
+# 10 double-stream blocks = 151.8 M trainable parameters, matching the
+# 150.6 M of b2b-pretrain-charlie's decoupled_nc_cls4_v1 (3 x 8 blocks at
+# 768 wide).  A double-stream block holds ~2x a single-stream block, so 10
+# here corresponds to its 24.
+depth_double: 10
+breath_preamble_depth: 2
+num_heads: 12
+head_dim: 64
+mlp_ratio: 2.6667
+pca_channels: 128
+attention_impl: sdpa
+time_conditioning: true
+
+# -------------------------------------------------------------- diffusion
+t_lognorm_mu: -0.8
+t_lognorm_sigma: 0.8
+cond_drop_rate: 0.1
+noise_scale: 2.0
+mask_padded_loss: true
+
+# -------------------------------------------------------------- optimizer
+# 64 is the measured L40S ceiling at this model size (33.4 GB peak of 47.7).
+micro_batch_size: 64
+# accum 1 at micro-batch 64 => global batch 256, the batch b2b's blr rule is
+# defined at, so learning_rate 1.5e-4 needs no rescaling. Also one gradient
+# all-reduce per step instead of six.
+grad_accum_steps: 1
+# 800 epochs x 22 steps/epoch (5,793 recordings / (64 x 4 ranks), accum 1).
+# The full-dataset config needs 54400 for the same 800 epochs.
+num_steps: 17600
+warmup_steps: 880   # 40 epochs, matching b2b's --warmup_epochs 40
+learning_rate: 0.00015
+adam_beta2: 0.95
+weight_decay: 0.05   # b2b's value; skips norms/biases via build_param_groups
+# b2b's --grad_clip default. Observed norms are 0.1-0.4, so this never binds in
+# normal training; it exists to catch a rare high-t sample, whose target is
+# amplified by up to 20x through the 1/(1-t) clamp in diffusion.py.
+max_grad_norm: 3.0
+# Horizon ~1/(1-decay) = 5,000 steps ~= 9% of the 54,400-step run. At 0.9999 the
+# horizon was 18% of the run, keeping the EMA weighted toward early weights.
+ema_decay: 0.9998
+amp_dtype: bf16
+compile_model: true   # measured 2.50x at this geometry
+
+# ----------------------------------------------------------------- runtime
+log_every: 100
+ckpt_every: 25000
+resume_ckpt_every: 5000
+save_keep: 3
+# Permanent milestones every 10k steps (5 over the 54,400-step run), plus the 3
+# most recent for crash recovery: ~8 files, ~20 GB. At 50000 a run this length
+# kept only its tail.
+save_keep_every: 10000
+sample_every: 5000
+sample_sampling_steps: 32
+sample_guidance_scale: 1.0   # dense conditioning: guidance 1.0 is the faithful setting
+eval_every: 5000
+eval_batches: 0   # 0 = full pass over the validation set
+eval_sampling_steps: 32
+eval_guidance_scale: 1.0
+
+wandb_enabled: true
+wandb_required: true   # abort at startup rather than train without metrics

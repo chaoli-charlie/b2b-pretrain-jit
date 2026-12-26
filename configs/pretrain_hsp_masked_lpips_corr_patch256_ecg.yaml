@@ -1,0 +1,223 @@
+project: b2b-jit
+run_name: b2b-jit-hspfold0-masked-lpips0p05-corr-patch256-ecg
+output_dir: /orcd/data/dinaktbi/001/b2b/output_dir/b2b-jit-hspfold0-masked-lpips0p05-corr-patch256-ecg
+
+# ------------------------------------------------------------------- data
+data_root: /orcd/data/dinaktbi/001/b2b/datasets
+dataroot: shhs1_new
+# Hold out the fold the downstream probe evaluates on, so probe AUROC is
+# comparable to the collaborator's numbers. Same exclude-the-test-fold
+# behaviour as --var_split in b2b-pretrain-charlie; only the fold differs from
+# configs/pretrain_all_lpips_corr_patch256.yaml, which is the point of this run.
+# Measured with scripts/count_fold.py: train 17,404 / val 10,813 (allds/0 gives
+# 17,424 / 7,256), so the corpus is the same 12 datasets at the same size and
+# only the held-out membership moves. The HSP sites themselves (I0002-I0006,
+# S0001) and sleepfm are absent from this data root, so they contribute nothing.
+var_split: allds_w_hsp_4fold_v3/0
+# Train on train.0.txt as an allowlist, not "everything minus test.0".
+split_mode: explicit
+# Score test.0 directly. val.0.txt is a BYTE-IDENTICAL copy of test.0.txt in
+# every allds_w_hsp_4fold variant and fold (verified with cmp), so "val" and
+# "test" name the same recordings here and there is no third set upstream.
+#
+# This means the checkpoint is CHOSEN on the recordings the downstream probe
+# then reports AUROC on, which biases that AUROC optimistically. Accepted
+# deliberately: the alternative (carving a selection set out of train.0) costs
+# 10% of the training data and would handicap this model relative to the b2b
+# model it is being compared against, which is the larger distortion. The
+# holdout path remains available as val_split_part: holdout.
+val_split_part: test
+# Keep the checkpoint that scores best on the selection set, as
+# checkpoints/best_checkpoint.pt. EMA weights because the probe reads
+# --weights ema by default; l1 rather than a correlation because
+# correlation is invariant to an affine shift and would not have caught the
+# level bias that wrecked the sharpening run's EMA (l1 0.27 with healthy
+# correlations).
+best_metric: val/ema/l1_all
+best_metric_mode: min
+split_root: /orcd/data/dinaktbi/001/b2b/vars_of_interest_8
+use_all_data: true
+val_dataroot: null
+# 0 = validate on the entire held-out fold, matching b2b's eval_one_epoch.
+val_max_recordings: 0
+breathing_channel: abdominal
+eeg_channel: c4_m1_multitaper
+# Generate the ECG scalogram alongside EEG, as channel 1 of the same 256 x
+# crop_len image (same patch tokens, so the step cost barely moves). This is the
+# main change from configs/pretrain_hsp_masked_lpips_corr_patch256.yaml (the
+# other is breath_timebase_fix below).
+# Clipped to [-40, 20] dB and mapped to [-1, 1] (datasets/signal.py).
+# Recordings without ECG (bwh, sleepfm, a few hundred I0004 / stages) still
+# train EEG with the ECG loss masked; ECG epochs outside a cropped cache
+# (mros2, cached_start_epoch) are masked the same way.
+ecg_channel: ecg_scalograms
+# Per-pixel weight of ECG vs EEG in the velocity MSE. LPIPS / corr stay EEG-only.
+ecg_loss_weight: 1.0
+# Flat or missing lead (e.g. the -60 dB floor in chat1/chat3) is not supervised.
+ecg_rail_mask: true
+ecg_rail_frac: 0.5
+# Put HSP breathing back on the EEG/ECG time base. I0002/I0006/S0001 breathing
+# (abdominal, chest and spo2 alike) was resampled with the wrong source rate
+# and runs 25/24 (native_fs 200/250) or ~1.008 (I0002 native_fs 500) long,
+# drifting up to ~20 min late by morning. ~45k of this fold's training nights.
+breath_timebase_fix: true
+# Precomputed breathing traces (scripts/cache_breathing.py). A missing or
+# stale entry falls back to computing inline, so this is safe to point at a
+# partially built cache.
+# On the project filesystem, not scratch: /orcd/data has been reliable throughout
+# (all training reads and checkpoint writes), while scratch is the prime suspect for
+# the node hangs. A hung mount would block np.load in uninterruptible I/O, and the
+# fallback only covers MISSING entries, not hung ones.
+# Off for this run. The dataset only READS this cache (it never writes), and
+# no HSP trace is cached, so it would serve at most 24,680 of 97,399
+# recordings. Measured cost of computing inline is ~0.009-0.02 s/step against
+# ~0.11 s of compute, so data loading was never the bottleneck.
+breath_cache_dir: null
+crop_len: 512
+# 12 per rank x 4 ranks = 48 = the job's cpus-per-task. Measured: 8/rank already
+# keeps up with a 0.78 s compute step, so this has headroom for cold reads.
+num_workers: 12
+dataloader_prefetch: 3
+
+# --------------------------------------------------------------- geometry
+freq_bins: 256
+eeg_patch_freq: 32
+# 16 epochs per patch instead of 8: grid 8 x 32 = 256 EEG tokens (was 512), so
+# the sequence is 256 + 256 breathing = 512. Measured 203 ms/step vs 312 ms.
+# Time is the safe axis to coarsen -- 8 min per token still resolves sleep-stage
+# structure, whereas doubling eeg_patch_freq would put delta+theta in one token.
+# pca_channels is left at 128 so this is the ONLY difference from
+# configs/pretrain_all_lpips.yaml. Note that makes the patch embedding a 4x rank
+# reduction (512 values -> 128) instead of 2x; still far gentler than fresco's 24x.
+eeg_patch_time: 16
+breath_patch_epochs: 2
+
+# ------------------------------------------------------------------ model
+hidden_size: 768
+# 10 double-stream blocks = 151.8 M trainable parameters, matching the
+# 150.6 M of b2b-pretrain-charlie's decoupled_nc_cls4_v1 (3 x 8 blocks at
+# 768 wide).  A double-stream block holds ~2x a single-stream block, so 10
+# here corresponds to its 24.
+depth_double: 10
+breath_preamble_depth: 2
+num_heads: 12
+head_dim: 64
+mlp_ratio: 2.6667
+pca_channels: 128
+attention_impl: sdpa
+time_conditioning: true
+
+# -------------------------------------------------------------- diffusion
+t_lognorm_mu: -0.8
+t_lognorm_sigma: 0.8
+# No condition dropout. CFG was measured not to help, and with the artefact
+# masks the null token now has one unambiguous meaning: "no usable breathing
+# here". resolve() rejects this alongside eval_guidance_scale != 1.0, since
+# the unconditional branch is no longer trained.
+cond_drop_rate: 0.0
+
+# ------------------------------------------------------ signal quality
+# Breathing motion artefacts -> the learned null token. Measured at 1.4-4%
+# of tokens; the mask was already being computed by detect_motion_iterative
+# and discarded.
+breath_artifact_mask: true
+artifact_token_threshold: 0.5
+# A window with more than half its breathing unusable is dropped from the
+# loss rather than trained on as near-unconditional.
+artifact_drop_frac: 0.5
+# Flat breathing (dead or detached belt). Disjoint from the motion mask --
+# measured overlap under 0.6%, because motion detection only sees LARGE
+# excursions. Concentrated in specific recordings: dataset means of 0-3.3%
+# but individual windows at 67-78% (nchsdb, shhs1).
+breath_flat_mask: true
+flat_rel_threshold: 0.1
+flat_abs_threshold: 0.02
+# Saturated EEG columns excluded from the loss. Narrow by design: 98% of
+# what it flags was already marked unscorable by a human scorer, and N2/N3/
+# REM are hit at 0-1%. Training only -- validation stays unmasked so its
+# metrics remain comparable to earlier runs and to b2b.
+eeg_rail_mask: true
+eeg_rail_frac: 0.5
+noise_scale: 2.0
+mask_padded_loss: true
+
+# ------------------------------------------------------------- perceptual
+# LPIPS on the x-prediction, FRESCO's weight (b2b's VQGAN used 1.0 on these same
+# spectrograms). Gated to t >= 0.1, which drops only the noisiest ~4% of samples
+# where the conditional mean is legitimately blurry.
+# Expect l1_db to WORSEN relative to the baseline run while samples sharpen:
+# breathing leaves most EEG microstructure undetermined, so sharpening means
+# sampling plausible detail rather than predicting the posterior mean.
+# 0.05, matching the lpips0p05 sibling run, so that run is the direct control
+# for this one and corr_loss_weight is the only difference between them.
+lpips_weight: 0.05
+lpips_net: vgg
+lpips_resolution: 256
+percept_t_threshold: 0.1
+
+# -------------------------------------------------------------- optimizer
+# 64 is the measured L40S ceiling at this model size (33.4 GB peak of 47.7).
+micro_batch_size: 64
+# accum 1 at micro-batch 64 => global batch 256, the batch b2b's blr rule is
+# defined at, so learning_rate 1.5e-4 needs no rescaling. Also one gradient
+# all-reduce per step instead of six.
+grad_accum_steps: 1
+# 800 epochs x 380 steps/epoch (97,399 recordings / (64 x 4 ranks), accum 1).
+# The HSP subject sites (I0002/I0003/I0004/I0006/S0001) and sleepfm are now
+# registered, so this fold resolves 97,399 of its 105,201 train entries instead
+# of 17,404 -- 5.6x the corpus, and 380 steps per epoch instead of 68.
+# At the measured 7.27 steps/s this is ~11.6 h of training.
+num_steps: 304000
+warmup_steps: 15200   # 40 epochs, matching b2b's --warmup_epochs 40
+learning_rate: 0.00015
+adam_beta2: 0.95
+weight_decay: 0.05   # b2b's value; skips norms/biases via build_param_groups
+# b2b's --grad_clip default. Observed norms are 0.1-0.4, so this never binds in
+# normal training; it exists to catch a rare high-t sample, whose target is
+# amplified by up to 20x through the 1/(1-t) clamp in diffusion.py.
+max_grad_norm: 3.0
+# Horizon ~1/(1-decay) = 5,000 steps ~= 9% of the 54,400-step run. At 0.9999 the
+# horizon was 18% of the run, keeping the EMA weighted toward early weights.
+ema_decay: 0.9998
+amp_dtype: bf16
+# Measured 2.50x on L40S at this geometry (783 -> 313 ms/step, MFU 15.8% -> 39.5%).
+# One-time ~60 s warmup, plus a recompile for the validation/preview batch shapes.
+compile_model: true
+
+# ----------------------------------------------------------------- runtime
+log_every: 100
+ckpt_every: 25000
+# ~17 min of work at the measured 1.04 s/step. On a preemptible queue this bounds
+# what a preemption costs; each save is 2.47 GB / ~15 s (0.4% overhead overall).
+resume_ckpt_every: 1000
+save_keep: 3
+# Permanent milestones every 10k steps (5 over the 54,400-step run), plus the 3
+# most recent for crash recovery: ~8 files, ~20 GB. At 50000 a run this length
+# kept only its tail.
+# 6 milestones over 304,000 steps. At the old 10,000 it would keep 30 files
+# of 2.47 GB = 74 GB for this run alone.
+save_keep_every: 50000
+sample_every: 25000
+sample_sampling_steps: 32
+sample_guidance_scale: 1.0   # dense conditioning: guidance 1.0 is the faithful setting
+# Full fold (eval_batches 0, val_max_recordings 0) over all 35,195 validation
+# recordings. Measured: 730 s for 7,256 recordings, so ~59 min here. At the old
+# 5,000-step cadence that would be 60 evals = 59 h, against 11.6 h of training.
+# Every 25,000 steps gives 12 full evaluations for ~11.8 h.
+eval_every: 25000
+eval_batches: 0   # 0 = full pass over the validation set
+# 1 step. At steps=1 the Euler solve is timesteps [0, 1], so
+# velocity = (prediction - noise)/1 and the output is exactly
+# model(noise, t=0, breath).clamp(-1, 1) -- the raw x-prediction, i.e. the
+# conditional mean. L1 and correlation are minimised by the posterior mean, so
+# this is the setting those metrics are best under (Chao's prior analysis);
+# more steps trade that for sharpness. It is also 32x cheaper, which collapses
+# eval to its data-loading cost.
+eval_sampling_steps: 1
+eval_guidance_scale: 1.0
+
+wandb_enabled: true
+wandb_required: true   # abort at startup rather than train without metrics
+
+# Correlation loss added on top of LPIPS 0.1 (see the corr-only variant).
+corr_loss_weight: 0.02

@@ -1,0 +1,117 @@
+project: b2b-jit
+run_name: b2b-jit-allds-fold0-patch256
+output_dir: /orcd/data/dinaktbi/001/b2b/output_dir/b2b-jit-allds-fold0-patch256
+
+# ------------------------------------------------------------------- data
+data_root: /orcd/data/dinaktbi/001/b2b/datasets
+dataroot: shhs1_new
+# Hold out the official fold: its test recordings leave training and become
+# the validation set (same behaviour as --var_split allds/0 in b2b-pretrain-charlie).
+var_split: allds/0
+split_root: /orcd/data/dinaktbi/001/b2b/vars_of_interest_8
+use_all_data: true
+val_dataroot: null
+# 0 = validate on the entire held-out fold, matching b2b's eval_one_epoch.
+val_max_recordings: 0
+breathing_channel: abdominal
+eeg_channel: c4_m1_multitaper
+# Precomputed breathing traces (scripts/cache_breathing.py). A missing or
+# stale entry falls back to computing inline, so this is safe to point at a
+# partially built cache.
+# On the project filesystem, not scratch: /orcd/data has been reliable throughout
+# (all training reads and checkpoint writes), while scratch is the prime suspect for
+# the node hangs. A hung mount would block np.load in uninterruptible I/O, and the
+# fallback only covers MISSING entries, not hung ones.
+breath_cache_dir: /orcd/data/dinaktbi/001/b2b/breath_cache
+crop_len: 512
+# 12 per rank x 4 ranks = 48 = the job's cpus-per-task. Measured: 8/rank already
+# keeps up with a 0.78 s compute step, so this has headroom for cold reads.
+num_workers: 12
+dataloader_prefetch: 3
+
+# --------------------------------------------------------------- geometry
+freq_bins: 256
+eeg_patch_freq: 32
+# Variant A: 16 epochs per patch instead of 8, halving the EEG token count
+# (grid 8 x 32 = 256 tokens instead of 8 x 64 = 512). Time is the safe axis to
+# coarsen -- 8 min per token still resolves sleep-stage structure, whereas
+# doubling eeg_patch_freq to 64 would put delta+theta inside one token and blur
+# exactly what the per-band metrics score.
+# Note this departs from b2b's VQGAN latent grid (which our 512 tokens matched),
+# so the "same token grid as MAGE" property is given up; the L1 and band
+# correlation metrics do not depend on it.
+eeg_patch_time: 16
+breath_patch_epochs: 2
+
+# ------------------------------------------------------------------ model
+hidden_size: 768
+# 10 double-stream blocks = 151.8 M trainable parameters, matching the
+# 150.6 M of b2b-pretrain-charlie's decoupled_nc_cls4_v1 (3 x 8 blocks at
+# 768 wide).  A double-stream block holds ~2x a single-stream block, so 10
+# here corresponds to its 24.
+depth_double: 10
+breath_preamble_depth: 2
+num_heads: 12
+head_dim: 64
+mlp_ratio: 2.6667
+# MUST rise with the patch: a patch now holds 32 x 16 = 512 values, so leaving
+# pca_channels at 128 would make the (activation-free) two-conv patch embedding a
+# 4x rank reduction and discard three quarters of every patch. 512 keeps the
+# patch -> token map full rank. Costs ~0.7 M parameters.
+pca_channels: 512
+attention_impl: sdpa
+time_conditioning: true
+
+# -------------------------------------------------------------- diffusion
+t_lognorm_mu: -0.8
+t_lognorm_sigma: 0.8
+cond_drop_rate: 0.1
+noise_scale: 2.0
+mask_padded_loss: true
+
+# -------------------------------------------------------------- optimizer
+# 64 is the measured L40S ceiling at this model size (33.4 GB peak of 47.7).
+micro_batch_size: 64
+# accum 1 at micro-batch 64 => global batch 256, the batch b2b's blr rule is
+# defined at, so learning_rate 1.5e-4 needs no rescaling. Also one gradient
+# all-reduce per step instead of six.
+grad_accum_steps: 1
+# 800 epochs x 68 steps/epoch (17,424 recordings / (64 x 4 ranks), accum 1).
+num_steps: 54400
+warmup_steps: 2720   # 40 epochs, matching b2b's --warmup_epochs 40
+learning_rate: 0.00015
+adam_beta2: 0.95
+weight_decay: 0.05   # b2b's value; skips norms/biases via build_param_groups
+# b2b's --grad_clip default. Observed norms are 0.1-0.4, so this never binds in
+# normal training; it exists to catch a rare high-t sample, whose target is
+# amplified by up to 20x through the 1/(1-t) clamp in diffusion.py.
+max_grad_norm: 3.0
+# Horizon ~1/(1-decay) = 5,000 steps ~= 9% of the 54,400-step run. At 0.9999 the
+# horizon was 18% of the run, keeping the EMA weighted toward early weights.
+ema_decay: 0.9998
+amp_dtype: bf16
+# Measured 2.50x on L40S at this geometry (783 -> 313 ms/step, MFU 15.8% -> 39.5%).
+# One-time ~60 s warmup, plus a recompile for the validation/preview batch shapes.
+compile_model: true
+
+# ----------------------------------------------------------------- runtime
+log_every: 100
+ckpt_every: 25000
+# ~17 min of work at the measured 1.04 s/step. On a preemptible queue this bounds
+# what a preemption costs; each save is 2.47 GB / ~15 s (0.4% overhead overall).
+resume_ckpt_every: 1000
+save_keep: 3
+# Permanent milestones every 10k steps (5 over the 54,400-step run), plus the 3
+# most recent for crash recovery: ~8 files, ~20 GB. At 50000 a run this length
+# kept only its tail.
+save_keep_every: 10000
+sample_every: 5000
+sample_sampling_steps: 32
+sample_guidance_scale: 1.0   # dense conditioning: guidance 1.0 is the faithful setting
+eval_every: 5000
+eval_batches: 0   # 0 = full pass over the validation set
+eval_sampling_steps: 32
+eval_guidance_scale: 1.0
+
+wandb_enabled: true
+wandb_required: true   # abort at startup rather than train without metrics
